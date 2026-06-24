@@ -23,12 +23,14 @@ import com.revenuecat.purchases.ui.revenuecatui.CustomVariableValue
 import com.revenuecat.purchases.common.workflows.PublishedWorkflow
 import com.revenuecat.purchases.common.workflows.WorkflowDataResult
 import com.revenuecat.purchases.common.workflows.WorkflowScreen
+import com.revenuecat.purchases.common.workflows.WorkflowScreenType
 import com.revenuecat.purchases.common.workflows.WorkflowStep
 import com.revenuecat.purchases.common.workflows.WorkflowTrigger
 import com.revenuecat.purchases.common.workflows.WorkflowTriggerAction
 import com.revenuecat.purchases.common.workflows.WorkflowTriggerType
 import com.revenuecat.purchases.common.events.FeatureEvent
 import com.revenuecat.purchases.common.workflows.events.WorkflowEvent
+import com.revenuecat.purchases.paywalls.events.ExitOfferType
 import com.revenuecat.purchases.paywalls.events.PaywallEvent
 import com.revenuecat.purchases.paywalls.events.PaywallEventType
 import com.revenuecat.purchases.paywalls.components.StackComponent
@@ -69,6 +71,9 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.After
 import org.junit.Before
@@ -191,6 +196,9 @@ class PaywallViewModelWorkflowTest {
         return WorkflowDataResult(workflow = wfl, enrolledVariants = null) to offerings
     }
 
+    private fun screenTypeMetadata(vararg types: String): JsonObject =
+        JsonObject(mapOf(WorkflowScreenType.METADATA_KEY to JsonArray(types.map { JsonPrimitive(it) })))
+
     private fun makeContextPackageWorkflow(): Pair<WorkflowDataResult, Offerings> {
         val earlyScreen = makeScreen(screenId1).copy(componentsConfig = noPackagesComponentsConfig)
         val terminalScreen = makeScreen(screenId2).copy(componentsConfig = twoPackageComponentsConfig)
@@ -209,6 +217,8 @@ class PaywallViewModelWorkflowTest {
             ),
             triggerActions = mapOf("action-next" to WorkflowTriggerAction.Step(stepId = "step-2")),
             paramValues = emptyMap(),
+            // Context (non-paywall) step: tagged with an empty screen_type so it suppresses paywall events.
+            metadata = screenTypeMetadata(),
         )
         val terminalStep = WorkflowStep(
             id = "step-2",
@@ -217,6 +227,8 @@ class PaywallViewModelWorkflowTest {
             triggers = emptyList(),
             triggerActions = emptyMap(),
             paramValues = emptyMap(),
+            // Paywall step: tagged so it reports paywall events.
+            metadata = screenTypeMetadata(WorkflowScreenType.PAYWALL),
         )
         val wfl = workflow.copy(
             steps = mapOf("step-1" to earlyStep, "step-2" to terminalStep),
@@ -1214,11 +1226,70 @@ class PaywallViewModelWorkflowTest {
 
         vm.closePaywall(result = null)
 
-        val workflowEvents = captured.filterIsInstance<WorkflowEvent>()
-        assertThat(workflowEvents).hasSize(1)
-        val completed = workflowEvents[0] as WorkflowEvent.StepCompleted
+        val completed = captured.filterIsInstance<WorkflowEvent.StepCompleted>().single()
         assertThat(completed.stepId).isEqualTo("step-1")
         assertThat(completed.toStepId).isNull()
+    }
+
+    @Test
+    fun `closePaywall without a purchase fires workflows Close for the current step`() {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+
+        val vm = createVm()
+        vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
+        captured.clear() // clear load event
+
+        vm.closePaywall(result = null)
+
+        val close = captured.filterIsInstance<WorkflowEvent.Close>().single()
+        assertThat(close.workflowId).isEqualTo(workflow.id)
+        assertThat(close.stepId).isEqualTo("step-1")
+        assertThat(close.isFirstStep).isTrue
+        // step-1 has a trigger to step-2, so it is not the terminal step.
+        assertThat(close.isLastStep).isFalse
+    }
+
+    @Test
+    fun `closePaywall after navigating forward fires workflows Close for the non-initial step`() {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+
+        val vm = createVm()
+        vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
+        // Navigate step-1 → step-2 (the terminal step) and settle the transition.
+        vm.handleWorkflowAction("btn-next", WorkflowTriggerType.ON_PRESS)
+        vm.onTransitionComplete(vm.workflowState.value!!.pendingTransition!!.id)
+        captured.clear() // clear load + forward nav events
+
+        vm.closePaywall(result = null)
+
+        val close = captured.filterIsInstance<WorkflowEvent.Close>().single()
+        assertThat(close.workflowId).isEqualTo(workflow.id)
+        assertThat(close.stepId).isEqualTo("step-2")
+        // step-2 is reached via a trigger and has none of its own, so it is the last (terminal) step.
+        assertThat(close.isFirstStep).isFalse
+        assertThat(close.isLastStep).isTrue
+    }
+
+    @Test
+    fun `closePaywall fires Close even on a non-paywall step that suppresses paywall events`() {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+        // step-1 is a context (non-paywall) step: paywall_close is suppressed, but workflows_close
+        // is a workflow-level abandonment signal and must still fire.
+        val (result, offerings) = makeContextPackageWorkflow()
+
+        val vm = createVm()
+        vm.startWorkflowPresentationFromResult(result, offerings, null)
+        captured.clear()
+
+        vm.closePaywall(result = null)
+
+        assertThat(captured.filterIsInstance<PaywallEvent>().filter { it.type == PaywallEventType.CLOSE })
+            .isEmpty()
+        val close = captured.filterIsInstance<WorkflowEvent.Close>().single()
+        assertThat(close.stepId).isEqualTo("step-1")
     }
 
     @Test
@@ -1300,6 +1371,151 @@ class PaywallViewModelWorkflowTest {
     }
 
     @Test
+    fun `closePaywall after a completed purchase does not fire workflows Close`() = runTest {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+        coEvery { purchases.awaitPurchase(any()) } returns PurchaseResult(
+            storeTransaction = mockk<StoreTransaction>(),
+            customerInfo = mockk<CustomerInfo>(),
+        )
+
+        val vm = createVm()
+        vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
+        advanceUntilIdle()
+        vm.handlePackagePurchase(activity = mockk<Activity>(), pkg = TestData.Packages.monthly)
+        captured.clear()
+
+        // A close after the purchase completed is not an abandonment, so no workflows_close.
+        vm.closePaywall(result = null)
+
+        assertThat(captured.filterIsInstance<WorkflowEvent.Close>()).isEmpty()
+    }
+
+    @Test
+    fun `closePaywall after a successful restore does not fire workflows Close`() = runTest {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+        coEvery { purchases.awaitRestore() } returns mockk<CustomerInfo>()
+
+        // shouldDisplayBlock is null in createVm, so a successful REVENUECAT restore does NOT auto-dismiss
+        // and does NOT set purchaseCompleted: the paywall stays up and the user dismisses manually.
+        val vm = createVm()
+        vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
+        advanceUntilIdle()
+        vm.handleRestorePurchases()
+        advanceUntilIdle()
+        captured.clear()
+
+        // Premise: the purchase-completed gate alone would not have suppressed Close here.
+        assertThat(vm.purchaseCompleted.value).isFalse
+
+        // A successful restore is a natural exit, not an abandonment, so no workflows_close.
+        vm.closePaywall(result = null)
+
+        assertThat(captured.filterIsInstance<WorkflowEvent.Close>()).isEmpty()
+        // The workflow was still live (StepCompleted fires on close), so Close was specifically
+        // suppressed by the restore flag, not because there was no current step to report.
+        assertThat(captured.filterIsInstance<WorkflowEvent.StepCompleted>()).hasSize(1)
+    }
+
+    @Test
+    fun `closePaywall after restore then a re-presentation refresh does not fire workflows Close`() = runTest {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+        coEvery { purchases.awaitRestore() } returns mockk<CustomerInfo>()
+
+        val vm = createVm()
+        vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
+        advanceUntilIdle()
+        // Successful restore with shouldDisplayBlock null: the paywall stays open, completion recorded.
+        vm.handleRestorePurchases()
+        advanceUntilIdle()
+
+        // A refresh re-presents the SAME open session (e.g. updateOptions -> presentWorkflow ->
+        // startWorkflowPresentation). The user has NOT dismissed, so the restore completion must survive
+        // and still suppress workflows_close on the eventual manual dismiss.
+        vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
+        advanceUntilIdle()
+        captured.clear()
+
+        vm.closePaywall(result = null)
+
+        assertThat(captured.filterIsInstance<WorkflowEvent.Close>()).isEmpty()
+    }
+
+    @Test
+    fun `closePaywall on a new session after an earlier purchase-dismiss still fires workflows Close`() = runTest {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+        every { purchases.purchasesAreCompletedBy } returns PurchasesAreCompletedBy.MY_APP
+        coEvery { purchases.awaitSyncPurchases() } returns mockk<CustomerInfo> {
+            every { activeSubscriptions } returns setOf()
+            every { nonSubscriptionTransactions } returns listOf()
+        }
+        val myAppPurchaseLogic = object : PaywallPurchaseLogic {
+            override suspend fun performPurchase(activity: Activity, params: PaywallPurchaseLogicParams) =
+                PurchaseLogicResult.Success
+            override suspend fun performRestore(customerInfo: CustomerInfo) = PurchaseLogicResult.Success
+        }
+
+        val vm = PaywallViewModelImpl(
+            resourceProvider = MockResourceProvider(),
+            purchases = purchases,
+            options = PaywallOptions.Builder(dismissRequest = {}).setPurchaseLogic(myAppPurchaseLogic).build(),
+            colorScheme = TestData.Constants.currentColorScheme,
+            isDarkMode = false,
+            shouldDisplayBlock = null,
+            backgroundDispatcher = testDispatcher,
+        )
+        vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
+        advanceUntilIdle()
+        // MY_APP purchase completes and auto-dismisses the paywall (closePaywall -> clearWorkflowState),
+        // which ends the session.
+        vm.handlePackagePurchase(activity = mockk<Activity>(), pkg = TestData.Packages.monthly)
+        advanceUntilIdle()
+
+        // The same ViewModel later presents a NEW workflow session. _purchaseCompleted stays true (sticky),
+        // but this session had no purchase, so abandoning it must still emit workflows_close.
+        vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
+        advanceUntilIdle()
+        captured.clear()
+
+        vm.closePaywall(result = null)
+
+        val close = captured.filterIsInstance<WorkflowEvent.Close>().single()
+        assertThat(close.stepId).isEqualTo("step-1")
+    }
+
+    @Test
+    fun `closePaywall on a new session after a REVENUECAT purchase-dismiss still fires workflows Close`() = runTest {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+        coEvery { purchases.awaitPurchase(any()) } returns PurchaseResult(
+            storeTransaction = mockk<StoreTransaction>(),
+            customerInfo = mockk<CustomerInfo>(),
+        )
+
+        val vm = createVm()
+        vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
+        advanceUntilIdle()
+        // REVENUECAT purchase completes and dismisses via options.dismissRequest() (not closePaywall),
+        // which ends the session on an embedded ViewModel that is not destroyed.
+        vm.handlePackagePurchase(activity = mockk<Activity>(), pkg = TestData.Packages.monthly)
+        advanceUntilIdle()
+
+        // The same ViewModel later presents a NEW workflow session with no purchase, so abandoning it
+        // must still emit workflows_close (the completion must not stick past the dismiss).
+        vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
+        advanceUntilIdle()
+        captured.clear()
+
+        vm.closePaywall(result = null)
+
+        val close = captured.filterIsInstance<WorkflowEvent.Close>().single()
+        assertThat(close.stepId).isEqualTo("step-1")
+    }
+
+    @Test
     fun `MY_APP purchase success during workflow fires StepCompleted with null toStepId`() = runTest {
         val captured = mutableListOf<FeatureEvent>()
         every { purchases.track(any()) } answers { captured.add(firstArg()) }
@@ -1328,6 +1544,7 @@ class PaywallViewModelWorkflowTest {
             colorScheme = TestData.Constants.currentColorScheme,
             isDarkMode = false,
             shouldDisplayBlock = null,
+            backgroundDispatcher = testDispatcher,
         )
         vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
         advanceUntilIdle()
@@ -1355,6 +1572,7 @@ class PaywallViewModelWorkflowTest {
             colorScheme = TestData.Constants.currentColorScheme,
             isDarkMode = false,
             shouldDisplayBlock = { false },
+            backgroundDispatcher = testDispatcher,
         )
         vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
         advanceUntilIdle()
@@ -1424,6 +1642,25 @@ class PaywallViewModelWorkflowTest {
     }
 
     @Test
+    fun `workflows Close carries the same traceId as the StepStarted from the same impression`() {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+
+        val vm = createVm()
+        vm.startWorkflowPresentationFromResult(fetchResult, testOfferings, null)
+        val startedTraceId = captured.filterIsInstance<WorkflowEvent.StepStarted>().single().traceId
+
+        vm.closePaywall(result = null)
+
+        // The abandonment Close belongs to the same impression, so it shares the load's trace ID.
+        val close = captured.filterIsInstance<WorkflowEvent.Close>().single()
+        assertThat(close.traceId).isEqualTo(startedTraceId)
+        // And the whole impression (StepStarted, StepCompleted, Close) shares one trace ID.
+        assertThat(captured.filterIsInstance<WorkflowEvent>().map { it.traceId }.distinct())
+            .containsExactly(startedTraceId)
+    }
+
+    @Test
     fun `re-presenting workflow while on step-2 fires StepCompleted for the abandoned step`() {
         val captured = mutableListOf<FeatureEvent>()
         every { purchases.track(any()) } answers { captured.add(firstArg()) }
@@ -1467,6 +1704,112 @@ class PaywallViewModelWorkflowTest {
             .filter { it.type == PaywallEventType.IMPRESSION }
         assertThat(impressions).isNotEmpty()
         assertThat(impressions.first().data.workflowId).isEqualTo(fetchResult.workflow.id)
+    }
+
+    @Test
+    fun `purchase initiated after same paywall workflow re-presentation carries current step metadata`() = runTest {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+        coEvery { purchases.awaitPurchase(any()) } returns PurchaseResult(
+            storeTransaction = mockk<StoreTransaction>(),
+            customerInfo = mockk(relaxed = true),
+        )
+        val vm = createVm()
+
+        // Both steps render the same screen, so the visual presentation fingerprint is identical
+        // across the re-presentation and the impression is de-duped. Only the workflow step id
+        // changes, which is exactly what withCurrentWorkflowMetadata must refresh on the
+        // already-tracked presentation data.
+        val sharedScreenSteps = mapOf(
+            "step-1" to step1.copy(screenId = screenId2),
+            "step-2" to step2.copy(screenId = screenId2),
+        )
+        val step1Result = WorkflowDataResult(
+            workflow = workflow.copy(
+                initialStepId = "step-1",
+                singleStepFallbackId = "step-1",
+                steps = sharedScreenSteps,
+            ),
+            enrolledVariants = null,
+        )
+        val step2Result = WorkflowDataResult(
+            workflow = workflow.copy(
+                initialStepId = "step-2",
+                singleStepFallbackId = "step-2",
+                steps = sharedScreenSteps,
+            ),
+            enrolledVariants = null,
+        )
+
+        vm.startWorkflowPresentationFromResult(step1Result, testOfferings, null)
+        vm.trackPaywallImpressionIfNeeded()
+        captured.clear()
+
+        vm.startWorkflowPresentationFromResult(step2Result, testOfferings, null)
+        vm.trackPaywallImpressionIfNeeded()
+        // Same visual fingerprint, so no new impression is emitted: this proves the de-dup branch
+        // (the one withCurrentWorkflowMetadata lives in) was taken, not a fresh re-creation.
+        assertThat(
+            captured.filterIsInstance<PaywallEvent>().none { it.type == PaywallEventType.IMPRESSION },
+        ).isTrue
+        vm.handlePackagePurchase(activity = mockk<Activity>(), pkg = TestData.Packages.monthly)
+        advanceUntilIdle()
+
+        val purchaseInitiated = captured.filterIsInstance<PaywallEvent>()
+            .single { it.type == PaywallEventType.PURCHASE_INITIATED }
+        assertThat(purchaseInitiated.data.workflowId).isEqualTo(step2Result.workflow.id)
+        assertThat(purchaseInitiated.data.stepId).isEqualTo("step-2")
+    }
+
+    @Test
+    fun `exit offer after same paywall workflow re-presentation carries current step metadata`() = runTest {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+        val vm = createVm()
+
+        // Both steps render the same screen, so the visual presentation fingerprint is identical
+        // across the re-presentation and the impression is de-duped. Only the workflow step id
+        // changes, which is exactly what withCurrentWorkflowMetadata must refresh on the
+        // already-tracked presentation data.
+        val sharedScreenSteps = mapOf(
+            "step-1" to step1.copy(screenId = screenId2),
+            "step-2" to step2.copy(screenId = screenId2),
+        )
+        val step1Result = WorkflowDataResult(
+            workflow = workflow.copy(
+                initialStepId = "step-1",
+                singleStepFallbackId = "step-1",
+                steps = sharedScreenSteps,
+            ),
+            enrolledVariants = null,
+        )
+        val step2Result = WorkflowDataResult(
+            workflow = workflow.copy(
+                initialStepId = "step-2",
+                singleStepFallbackId = "step-2",
+                steps = sharedScreenSteps,
+            ),
+            enrolledVariants = null,
+        )
+
+        vm.startWorkflowPresentationFromResult(step1Result, testOfferings, null)
+        vm.trackPaywallImpressionIfNeeded()
+        captured.clear()
+
+        vm.startWorkflowPresentationFromResult(step2Result, testOfferings, null)
+        vm.trackPaywallImpressionIfNeeded()
+        // Same visual fingerprint, so no new impression is emitted: this proves the de-dup branch
+        // (the one withCurrentWorkflowMetadata lives in) was taken, not a fresh re-creation.
+        assertThat(
+            captured.filterIsInstance<PaywallEvent>().none { it.type == PaywallEventType.IMPRESSION },
+        ).isTrue
+        vm.trackExitOffer(ExitOfferType.DISMISS, exitOfferingIdentifier = "exit-offering-id")
+        advanceUntilIdle()
+
+        val exitOffer = captured.filterIsInstance<PaywallEvent>()
+            .single { it.type == PaywallEventType.EXIT_OFFER }
+        assertThat(exitOffer.data.workflowId).isEqualTo(step2Result.workflow.id)
+        assertThat(exitOffer.data.stepId).isEqualTo("step-2")
     }
 
     @Test
@@ -1623,4 +1966,107 @@ class PaywallViewModelWorkflowTest {
     }
 
     // endregion purchase/restore callbacks
+
+    // region screen_type paywall-event gating
+
+    private fun singleStepScreenTypeWorkflow(metadata: JsonObject?): WorkflowDataResult {
+        val step = WorkflowStep(
+            id = "step-only",
+            type = "screen",
+            screenId = screenId1,
+            triggers = emptyList(),
+            triggerActions = emptyMap(),
+            metadata = metadata,
+        )
+        return WorkflowDataResult(
+            workflow = workflow.copy(
+                initialStepId = "step-only",
+                steps = mapOf("step-only" to step),
+                screens = mapOf(screenId1 to makeScreen(screenId1)),
+                singleStepFallbackId = "step-only",
+            ),
+            enrolledVariants = null,
+        )
+    }
+
+    private fun List<FeatureEvent>.paywallEventsOfType(type: PaywallEventType) =
+        filterIsInstance<PaywallEvent>().filter { it.type == type }
+
+    @Test
+    fun `step tagged paywall reports impression and close`() = runTest {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+
+        val vm = createVm()
+        vm.startWorkflowPresentationFromResult(
+            singleStepScreenTypeWorkflow(screenTypeMetadata(WorkflowScreenType.PAYWALL)),
+            testOfferings,
+            null,
+        )
+        vm.trackPaywallImpressionIfNeeded()
+        assertThat(captured.paywallEventsOfType(PaywallEventType.IMPRESSION)).hasSize(1)
+
+        vm.closePaywall(result = null)
+        assertThat(captured.paywallEventsOfType(PaywallEventType.CLOSE)).hasSize(1)
+    }
+
+    @Test
+    fun `step tagged non-paywall suppresses impression and close`() = runTest {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+
+        val vm = createVm()
+        // Empty screen_type means "explicitly not a paywall".
+        vm.startWorkflowPresentationFromResult(
+            singleStepScreenTypeWorkflow(screenTypeMetadata()),
+            testOfferings,
+            null,
+        )
+        vm.trackPaywallImpressionIfNeeded()
+        vm.closePaywall(result = null)
+
+        assertThat(captured.filterIsInstance<PaywallEvent>()).isEmpty()
+    }
+
+    @Test
+    fun `untagged fallback step reports impression to preserve behavior`() = runTest {
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+
+        val vm = createVm()
+        // No metadata → stepScreenType is null (untagged / pre-rollout) → falls back to the structural
+        // inference `id == singleStepFallbackId`. Here the only step is the fallback, so it reports.
+        vm.startWorkflowPresentationFromResult(
+            singleStepScreenTypeWorkflow(metadata = null),
+            testOfferings,
+            null,
+        )
+        vm.trackPaywallImpressionIfNeeded()
+
+        assertThat(captured.paywallEventsOfType(PaywallEventType.IMPRESSION)).hasSize(1)
+    }
+
+    @Test
+    fun `untagged non-fallback step suppresses impression matching pre-rollout behavior`() = runTest {
+        // When no step carries screen_type (pre-rollout / legacy backend), gating falls back to the
+        // prior structural inference: only the singleStepFallbackId step reports. step-1 (initial) is
+        // NOT the fallback here (step-2 is), so it suppresses — matching the behavior on main before the
+        // screen_type rollout, rather than over-reporting on every step.
+        val captured = mutableListOf<FeatureEvent>()
+        every { purchases.track(any()) } answers { captured.add(firstArg()) }
+
+        val vm = createVm()
+        // Base workflow steps carry no screen_type; point the fallback at step-2 so step-1 is a
+        // non-fallback initial step.
+        val untaggedMultiStep = WorkflowDataResult(
+            workflow = workflow.copy(singleStepFallbackId = "step-2"),
+            enrolledVariants = null,
+        )
+        vm.startWorkflowPresentationFromResult(untaggedMultiStep, testOfferings, null)
+        vm.trackPaywallImpressionIfNeeded()
+
+        assertThat(captured.paywallEventsOfType(PaywallEventType.IMPRESSION)).isEmpty()
+    }
+
+    // endregion
 }

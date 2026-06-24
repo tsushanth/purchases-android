@@ -24,6 +24,7 @@ import com.revenuecat.purchases.PurchasesErrorCode
 import com.revenuecat.purchases.PurchasesException
 import com.revenuecat.purchases.common.workflows.PublishedWorkflow
 import com.revenuecat.purchases.common.workflows.WorkflowDataResult
+import com.revenuecat.purchases.common.workflows.WorkflowScreenType
 import com.revenuecat.purchases.common.workflows.WorkflowStep
 import com.revenuecat.purchases.common.workflows.WorkflowTriggerAction
 import com.revenuecat.purchases.common.workflows.WorkflowTriggerType
@@ -210,6 +211,15 @@ internal class PaywallViewModelImpl(
     private var preWarmJob: Job? = null
     private var transitionIdCounter: Int = 0
 
+    // Per-session flag: a completed purchase or a successful restore is a natural workflow exit, not an
+    // abandonment, so it suppresses workflows_close. The session boundary is the dismiss (reset in
+    // clearWorkflowState), NOT each render/refresh, so an in-session completion that leaves the paywall
+    // visible (e.g. a restore with no shouldDisplayBlock) survives option/locale/color refreshes. Tracked
+    // separately from the sticky, public _purchaseCompleted (which also gates exit offers and is observed
+    // by the host, and which a restore only sets when shouldDisplayBlock auto-dismisses). Mirrors iOS's
+    // per-session hasCompletedInSession (purchased || restored), reset at the dismiss boundary.
+    private var workflowCompletedInSession: Boolean = false
+
     private enum class WorkflowStepEntryReason(val value: String) {
         START("start"),
         FORWARD("forward"),
@@ -317,6 +327,9 @@ internal class PaywallViewModelImpl(
     override fun closePaywall(result: PaywallResult?) {
         Logger.d("Paywalls: Close paywall initiated")
         trackCurrentWorkflowStepCompleted()
+        if (!workflowCompletedInSession) {
+            trackCurrentWorkflowAbandoned()
+        }
         trackPaywallClose()
         val exitOffering = if (!_purchaseCompleted.value && shouldTriggerExitOfferForCurrentStep) {
             preloadedExitOffering
@@ -356,6 +369,12 @@ internal class PaywallViewModelImpl(
         currentWorkflowStepTracksPaywallEvents = true
         workflowStepStateCache.clear()
         _workflowState.value = null
+        // The dismiss is the session boundary: the next presentation on this ViewModel is a new session,
+        // so completion from this one must not suppress its abandonment. Runs after closePaywall has
+        // already made its workflows_close decision. A refresh/re-render of an open session does not
+        // pass through here, so an in-session completion (e.g. a restore that leaves the paywall up)
+        // is preserved across refreshes.
+        workflowCompletedInSession = false
     }
 
     private fun updateExitOfferData(data: ExitOfferData) {
@@ -427,7 +446,12 @@ internal class PaywallViewModelImpl(
         val targetFingerprint = computePresentationFingerprint() ?: return
         val existing = paywallPresentationData
 
-        if (existing?.presentationFingerprint() == targetFingerprint) return
+        if (existing?.presentationFingerprint() == targetFingerprint) {
+            // Impressions are de-duped by visual presentation, but workflow attribution
+            // is contextual and can change while the presentation stays the same.
+            paywallPresentationData = existing.withCurrentWorkflowMetadata()
+            return
+        }
 
         if (existing != null) {
             if (!isWorkflowPresentation) {
@@ -508,6 +532,9 @@ internal class PaywallViewModelImpl(
                     when (val result = customRestoreHandler(customerInfo)) {
                         is PurchaseLogicResult.Success -> {
                             val updatedCustomerInfo = purchases.awaitSyncPurchases()
+                            // A successful restore is a natural workflow exit, not an abandonment, even if
+                            // the paywall stays visible (no shouldDisplayBlock). Suppress workflows_close.
+                            workflowCompletedInSession = true
 
                             shouldDisplayBlock?.let {
                                 if (!it(updatedCustomerInfo)) {
@@ -540,6 +567,9 @@ internal class PaywallViewModelImpl(
                     }
                     val customerInfo = purchases.awaitRestore()
                     Logger.i("Restore purchases successful: $customerInfo")
+                    // A successful restore is a natural workflow exit, not an abandonment, even if the
+                    // paywall stays visible (no shouldDisplayBlock). Suppress workflows_close on dismiss.
+                    workflowCompletedInSession = true
                     listener?.onRestoreCompleted(customerInfo)
 
                     shouldDisplayBlock?.let {
@@ -548,6 +578,9 @@ internal class PaywallViewModelImpl(
                             Logger.d("Dismissing paywall after restore since display condition has not been met")
                             trackCurrentWorkflowStepCompleted()
                             options.dismissRequest()
+                            // Bypasses closePaywall, so run the same session cleanup here to reset
+                            // workflowCompletedInSession at the dismiss boundary.
+                            clearWorkflowState()
                         }
                     }
                 }
@@ -662,6 +695,8 @@ internal class PaywallViewModelImpl(
                         is PurchaseLogicResult.Success -> {
                             val customerInfo = purchases.awaitSyncPurchases()
                             _purchaseCompleted.value = true
+                            // Set before closePaywall so the abandonment gate sees this as a completion.
+                            workflowCompletedInSession = true
                             Logger.d("Dismissing paywall after purchase")
                             closePaywall(PaywallResult.Purchased(customerInfo))
                         }
@@ -706,10 +741,14 @@ internal class PaywallViewModelImpl(
 
                     val purchaseResult = purchases.awaitPurchase(purchaseParamsBuilder)
                     _purchaseCompleted.value = true
+                    workflowCompletedInSession = true
                     listener?.onPurchaseCompleted(purchaseResult.customerInfo, purchaseResult.storeTransaction)
                     Logger.d("Dismissing paywall after purchase")
                     trackCurrentWorkflowStepCompleted()
                     options.dismissRequest()
+                    // This direct-dismiss completion bypasses closePaywall, so run the same session
+                    // cleanup here to reset workflowCompletedInSession at the dismiss boundary.
+                    clearWorkflowState()
                 }
                 else -> {
                     Logger.e("Unsupported purchase completion type: ${purchases.purchasesAreCompletedBy}")
@@ -1268,6 +1307,29 @@ internal class PaywallViewModelImpl(
         }
     }
 
+    /**
+     * Fires [WorkflowEvent.Close] for the step the user is currently on, if any. No-op for
+     * non-workflow paywalls. This is the workflow-level abandonment signal: unlike paywall_close it is
+     * not gated by [WorkflowStep.tracksPaywallEvents], so abandonment that happens on a non-paywall step
+     * (e.g. before the offer is shown) is still captured. Only fired from [closePaywall] when the
+     * workflow was not completed (no purchase).
+     */
+    private fun trackCurrentWorkflowAbandoned() {
+        val workflowResult = currentWorkflowResult ?: return
+        val step = currentWorkflowStep ?: return
+        val workflow = workflowResult.workflow
+        purchases.track(
+            WorkflowEvent.Close(
+                creationData = WorkflowEvent.CreationData(UUID.randomUUID(), Date()),
+                workflowId = workflow.id,
+                stepId = step.id,
+                traceId = workflowTraceId,
+                isFirstStep = step.id == workflow.initialStepId,
+                isLastStep = isTerminalStep(workflow, step.id),
+            ),
+        )
+    }
+
     @Suppress("ReturnCount")
     private fun validateStep(step: WorkflowStep, workflow: PublishedWorkflow, offerings: Offerings): String? {
         val screenId = step.screenId
@@ -1281,8 +1343,24 @@ internal class PaywallViewModelImpl(
         return null
     }
 
-    private fun WorkflowStep.tracksPaywallEvents(workflow: PublishedWorkflow): Boolean =
-        id == workflow.singleStepFallbackId
+    /**
+     * Whether this workflow step reports paywall events (`paywall_impression` / `paywall_close`),
+     * driven by the backend `screen_type` tag (khepri #21429):
+     * - tagged with `paywall` → reports;
+     * - tagged without `paywall` (including an empty list) → suppressed;
+     * - untagged (null `screen_type`, e.g. a pre-rollout/legacy payload) → falls back to the prior
+     *   structural inference `id == singleStepFallbackId`, so untagged workflows behave exactly as
+     *   before the `screen_type` rollout (only the fallback step reports) rather than over-reporting
+     *   on every step.
+     *
+     * Once the backend republishes a workflow it tags exactly the fallback step as `["paywall"]`, so
+     * tagged behavior is equivalent to the fallback while the explicit signal lets the backend classify
+     * steps independently of `single_step_fallback_id`.
+     */
+    private fun WorkflowStep.tracksPaywallEvents(workflow: PublishedWorkflow): Boolean {
+        val screenType = stepScreenType ?: return id == workflow.singleStepFallbackId
+        return screenType.contains(WorkflowScreenType.PAYWALL)
+    }
 
     private fun getCurrentLocaleList(): LocaleListCompat {
         val preferredLocale = purchases.preferredUILocaleOverride ?: return LocaleListCompat.getDefault()
@@ -1435,10 +1513,11 @@ internal class PaywallViewModelImpl(
     @Suppress("ReturnCount")
     private fun createEventData(): PaywallEvent.Data? {
         val workflowId = currentWorkflowResult?.workflow?.id
+        val stepId = _workflowState.value?.currentStepId
         return when (val currentState = state.value) {
-            is PaywallState.Loaded.Legacy -> currentState.createEventData(workflowId)
+            is PaywallState.Loaded.Legacy -> currentState.createEventData(workflowId, stepId)
 
-            is PaywallState.Loaded.Components -> currentState.createEventData(workflowId)
+            is PaywallState.Loaded.Components -> currentState.createEventData(workflowId, stepId)
 
             is PaywallState.Error,
             is PaywallState.Loading,
@@ -1449,7 +1528,7 @@ internal class PaywallViewModelImpl(
         }
     }
 
-    private fun PaywallState.Loaded.Legacy.createEventData(workflowId: String?): PaywallEvent.Data? {
+    private fun PaywallState.Loaded.Legacy.createEventData(workflowId: String?, stepId: String?): PaywallEvent.Data? {
         val offering = offering
         val revision = this.offering.paywall?.revision ?: this.offering.paywallComponents?.data?.revision ?: run {
             Logger.e("Null paywall revision trying to create event data")
@@ -1466,10 +1545,14 @@ internal class PaywallViewModelImpl(
             localeIdentifier = locale.toString(),
             darkMode = isDarkMode,
             workflowId = workflowId,
+            stepId = stepId,
         )
     }
 
-    private fun PaywallState.Loaded.Components.createEventData(workflowId: String?): PaywallEvent.Data? {
+    private fun PaywallState.Loaded.Components.createEventData(
+        workflowId: String?,
+        stepId: String?,
+    ): PaywallEvent.Data? {
         val offering = offering
         val paywallData = this.offering.paywallComponents ?: run {
             Logger.e("Null paywall revision trying to create event data")
@@ -1484,6 +1567,7 @@ internal class PaywallViewModelImpl(
             localeIdentifier = locale.toString(),
             darkMode = isDarkMode,
             workflowId = workflowId,
+            stepId = stepId,
         )
     }
 
@@ -1547,6 +1631,16 @@ internal class PaywallViewModelImpl(
             localeIdentifier = localeIdentifier,
             darkMode = darkMode,
         )
+
+    private fun PaywallEvent.Data.withCurrentWorkflowMetadata(): PaywallEvent.Data {
+        val workflowId = currentWorkflowResult?.workflow?.id
+        val stepId = _workflowState.value?.currentStepId
+        return if (this.workflowId == workflowId && this.stepId == stepId) {
+            this
+        } else {
+            copy(workflowId = workflowId, stepId = stepId)
+        }
+    }
 
     /**
      * Extracts default custom variable values from the offering's UiConfig.
